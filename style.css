@@ -96,3 +96,21 @@ body #dashboard .student-summary-grid{grid-template-columns:repeat(2,minmax(0,1f
 #qrcode img,#qrcode canvas,#eventPointsCode img,#eventPointsCode canvas{width:min(420px,100%)!important;height:auto!important;aspect-ratio:1/1;image-rendering:auto}
 .qr-box{min-height:480px;padding:16px;background:#fff}
 @media(max-width:760px){.qr-box{min-height:unset}.qr-layout{grid-template-columns:minmax(0,1fr)}}
+
+.dashboard-tools{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;position:relative}
+body #dashboard .dashboard-tools .menu-toggle{z-index:auto}
+#staffSearch{margin-top:4px}
+.staff-search-box{position:absolute;right:0;top:46px;z-index:4;width:min(380px,100%);padding:14px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px #102b6520}
+#staffSearchResults{display:grid;gap:5px;max-height:45vh;overflow:auto;margin-top:8px}
+#staffSearchResults button{text-align:left}
+#staffSearchResults small{display:block;color:var(--muted);margin-top:4px}
+.roster-dialog{width:min(650px,calc(100% - 24px));max-height:90dvh;padding:22px;border:1px solid var(--line);border-radius:16px;color:var(--ink)}
+.roster-dialog::backdrop{background:#081a3380}
+.roster-choices{max-height:49dvh;overflow:auto}
+.roster-choice{display:flex;flex-direction:row;align-items:center;padding:9px;border-bottom:1px solid var(--line)}
+.roster-choice input{position:absolute;width:1px;height:1px;opacity:0}
+.roster-mark{width:1.55rem;text-align:center;color:var(--red);font-size:1.2rem;border-radius:4px}
+.roster-choice input:focus-visible + .roster-mark{outline:2px solid var(--blue)}
+.roster-mark::after{content:"×"}
+.roster-choice input:checked + .roster-mark{color:var(--green)}
+.roster-choice input:checked + .roster-mark::after{content:"✓"}

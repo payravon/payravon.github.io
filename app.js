@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(message){const n=$('toast');n.textContent=message;n.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>n.classList.remove('show'),3800)}
-function view(name){if(name!=='dashboard'&&document.body.classList.contains('mobile-nav-open'))closeMobileMenu();['setup','welcome','register','login','hold','dashboard'].forEach(x=>$(x).classList.toggle('hidden',x!==name))}
+function view(name){if(name!=='dashboard'&&document.body.classList.contains('mobile-nav-open'))closeMobileMenu();['setup','welcome','register','login','hold','recovery','dashboard'].forEach(x=>$(x).classList.toggle('hidden',x!==name))}
 function fail(err){
  console.error('Payravon API error', err);
  const code = String(err?.code || '').toLowerCase();
@@ -29,7 +29,7 @@ const configured = /^https:\/\/[^\s]+\.supabase\.co\/?$/.test(config.supabaseUrl
 const client = configured && window.supabase ? window.supabase.createClient(config.supabaseUrl, config.supabasePublishableKey, {
   auth: { persistSession: true, autoRefreshToken: true }
 }) : null;
-let current=null, activeTab='home', busy=false;
+let current=null, activeTab='home', busy=false, recovering=false;
 let data={universities:[],students:[],lessons:[],attendance:[],announcements:[],warnings:[],points:[],registrations:[]};
 function role(){return current?.role||'student'}
 function isStaff(){return role()==='admin'||role()==='super_admin'}
@@ -66,10 +66,11 @@ async function loadData(){
   jobs.push(q('points_ledger',{order:'created_at',ascending:false}));
   jobs.push(q('event_points_awards',{select:'student_id,points,reason,created_at',order:'created_at',ascending:false}));
   jobs.push(isStaff()?Promise.resolve([]):q('announcement_registrations',{order:'announcement_id'}));
-  const [lessons,attendance,announcements,students,points,eventPoints,registrations]=await Promise.all(jobs);
+  jobs.push(q('point_deductions',{order:'created_at',secondaryOrder:'id',ascending:false}));
+  const [lessons,attendance,announcements,students,points,eventPoints,registrations,deductions]=await Promise.all(jobs);
   data.lessons=lessons;data.attendance=attendance;data.announcements=announcements;
   data.students=students;
-  data.points=[...points,...eventPoints].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
+  data.points=[...points,...eventPoints,...deductions].sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
   data.registrations=registrations;
   if(isStaff()){
     const {data:warnings,error}=await client.rpc('absence_warnings');
@@ -81,7 +82,9 @@ async function loadData(){
   } else data.warnings=[];
 }
 async function loadCurrent(){
+  if(recovering)return;
   const {data:auth,error:authError}=await client.auth.getUser();
+  if(recovering)return;
   if(authError||!auth?.user){current=null;$('logoutBtn').hidden=true;view('welcome');return}
   const {data:profile,error}=await client.from('profiles').select('*').eq('id',auth.user.id).single();
   if(error){fail(error);view('welcome');return}
@@ -97,6 +100,7 @@ async function loadCurrent(){
 }
 async function refresh(tab=activeTab){await loadCurrent();if(current&&$('dashboard').classList.contains('hidden')===false)renderTabs(tab)}
 function openDashboard(){
+ $('staffSearch').hidden=!isStaff();if(!isStaff())closeStaffSearch();
  view('dashboard');document.body.classList.toggle('staff-layout',isStaff());$('dashRole').textContent=role()==='student'?'КАБИНЕТИ ДОНИШҶӮ':role()==='admin'?'КАБИНЕТИ ADMIN':'ИДОРАКУНИИ УМУМӢ';
  $('dashTitle').textContent=role()==='student'?'Салом, '+current.full_name:'Панели идоракунӣ';
  $('dashSubtitle').textContent=role()==='student'?'Маълумоти курс ва иштироки шумо':'Идоракунии донишҷӯён ва 30 дарс';
@@ -125,7 +129,7 @@ function renderCountdown(seconds){
  return seconds===0?'Вақт фаро расид':`${days} рӯз · ${String(hours).padStart(2,'0')} соат · ${String(mins).padStart(2,'0')} дақ · ${String(secs).padStart(2,'0')} сония`;
 }
 function registrationClosed(a){
- return a.is_active===false || (a.countdown_to && new Date(a.countdown_to).getTime()<=Date.now());
+ return a.is_active===false || a.attendance_finalized_at || (a.countdown_to && new Date(a.countdown_to).getTime()<=Date.now());
 }
 function registrationEnabled(a){return a.registration_mode==='all'||a.registration_mode==='limited'}
 function registrationFull(a){return a.registration_mode==='limited'&&a.registered_count>=a.participant_limit}
@@ -135,6 +139,7 @@ function registrationCount(a){
   : `Барои ҳама · ${Number(a.registered_count)} сабт`;
 }
 function registrationStatus(a){
+ if(a.attendance_finalized_at)return '<span class="status ok">Иштирок тасдиқ шуд</span>';
  if(registrationFull(a))return '<span class="status no">Ҷойҳо пур шуданд</span>';
  if(registrationClosed(a))return '<span class="status no">Сабти ном баста аст</span>';
  return '';
@@ -149,6 +154,7 @@ function registrationInfo(a){
   <div class="event-roster" hidden>
    <button type="button" class="btn primary" data-export-event="${esc(a.id)}">Боргирии CSV</button>
    <div data-roster-content></div>
+   ${!a.attendance_finalized_at&&Number(a.bonus_points)>0?`<button type="button" class="btn secondary" data-take-attendance="${esc(a.id)}">Тасдиқи иштирок ва додани хол</button>`:''}
   </div>`;
  else if(!action)action=`<button type="button" class="btn primary" data-join-event="${esc(a.id)}">Ман иштирок мекунам</button>`;
  return `<div class="announcement-actions"><strong data-event-count="${esc(a.id)}">${registrationCount(a)}</strong> ${action}</div>`;
@@ -156,10 +162,10 @@ function registrationInfo(a){
 function renderUrgentBanner(){
  const container=$('urgentBanner');if(!container||!current)return;
  const now=Date.now();
- const featured=data.announcements.filter(a=>a.is_active!==false&&a.is_urgent&&a.is_pinned&&(!a.countdown_to||new Date(a.countdown_to).getTime()>now))
+ const featured=data.announcements.filter(a=>!a.deleted_at&&a.is_active!==false&&a.is_urgent&&a.is_pinned&&(!a.countdown_to||new Date(a.countdown_to).getTime()>now))
   .sort((a,b)=>Number(b.id)-Number(a.id))[0];
  if(!featured){
-  const latest=!isStaff()&&data.announcements.find(a=>registrationEnabled(a)&&!registrationClosed(a));
+  const latest=!isStaff()&&data.announcements.find(a=>!a.deleted_at&&registrationEnabled(a)&&!registrationClosed(a));
   container.hidden=!latest;
   container.innerHTML=latest?`<div class="panel-card"><strong>📢 ${esc(latest.title)}</strong> <button type="button" class="btn secondary" id="openEventAnnouncements">Дидани эълонҳо</button></div>`:'';
   if(latest)$('openEventAnnouncements').onclick=()=>renderTabs('announcements');
@@ -206,7 +212,7 @@ async function changeStudent(id,action){
  if(!student)return;
  const messages={approve:`Дархости «${student.full_name}» тасдиқ шавад?`,reject:`Дархости «${student.full_name}» рад шавад?`,remove:`«${student.full_name}» ғайрифаъол карда шавад? Сабтҳои иштирок нигоҳ дошта мешаванд.`,exclude:`«${student.full_name}» ду дарси пайдарпай ғоиб буд. Аз курс хориҷ карда шавад?`};
  if(!confirm(messages[action]))return;
- try{const {error}=await client.rpc('manage_student',{p_student:id,p_action:action});if(error)throw error;await refresh('students');toast('Амалиёт иҷро шуд.')}catch(e){fail(e)}
+ try{const {error}=await client.rpc('manage_student',{p_student:id,p_action:action});if(error)throw error;await refresh('students');toast('Амалиёт иҷро шуд.');return true}catch(e){fail(e);return false}
 }
 function lessons(){
  const staff=isStaff();
@@ -223,14 +229,17 @@ function lessons(){
 }
 function qrPanel(){
  if(!isStaff())return;
- panel(`<div class="panel-card"><h3>QR-коди дарс</h3><div class="qr-layout"><div class="qr-info"><label>Интихоби дарс<select id="qrLesson">${data.lessons.map(l=>`<option value="${l.id}">${l.id} — ${esc(l.title)} ${l.status==='completed'?'(Анҷом ёфтааст)':''}</option>`).join('')}</select></label><p class="notice">QR-код 20 дақиқа эътибор дорад. Барои донишҷӯёне, ки хол нагирифтанд, QR-ро дубора кушоед. Барои ҳар дарс хол танҳо як маротиба бояд сабт шавад.</p><button class="btn primary" id="makeQR">Сохтан / дубора кушодани QR</button><button class="btn danger" id="stopQR">Анҷом додани дарс</button><div id="qrMeta" class="muted">Ҳоло QR сохта нашудааст.</div></div><div class="qr-box"><div id="qrcode"></div><div id="qrPlaceholder" class="qr-placeholder">QR-код дар ин ҷо намоиш дода мешавад.</div></div></div></div>`);
+ panel(`<div class="panel-card"><h3>QR-коди дарс</h3><div class="qr-layout"><div class="qr-info"><label>Интихоби дарс<select id="qrLesson">${data.lessons.map(l=>`<option value="${l.id}">${l.id} — ${esc(l.title)} ${l.status==='completed'?'(Анҷом ёфтааст)':''}</option>`).join('')}</select></label><label>Муҳлати QR (дақиқа)<input id="lessonMinutes" type="number" min="1" max="1440" step="1" value="20" required></label><button class="btn primary" id="makeQR">Сохтан / дубора кушодани QR</button><button class="btn danger" id="stopQR">Анҷом додани дарс</button><div id="qrMeta" class="muted">Ҳоло QR сохта нашудааст.</div></div><div class="qr-box"><div id="qrcode"></div><div id="qrPlaceholder" class="qr-placeholder">QR-код дар ин ҷо намоиш дода мешавад.</div></div></div></div>`);
  $('makeQR').onclick=async()=>{
-  try{const id=Number($('qrLesson').value);const {data:qr,error}=await client.rpc('start_lesson_qr',{p_lesson:id});if(error)throw error;
+  const minutes=$('lessonMinutes');if(!minutes.reportValidity())return;
+  const button=$('makeQR');button.disabled=true;
+  try{const id=Number($('qrLesson').value);const {data:qr,error}=await client.rpc('start_lesson_qr',{p_lesson:id,p_minutes:Number(minutes.value)});if(error)throw error;
+   if(!button.isConnected)return;
    if(typeof QRCode==='undefined')throw Error('Китобхонаи QR бор нашуд. Интернетро санҷед.');
    $('qrcode').innerHTML='';$('qrPlaceholder').hidden=true;
    new QRCode($('qrcode'),{text:JSON.stringify({lesson:qr.lesson,token:qr.token}),width:420,height:420,correctLevel:QRCode.CorrectLevel.H});
-   $('qrMeta').textContent=`Дарси ${id} · Эътибор то: ${dateTime(qr.expires_at)}`;toast('QR-и 20-дақиқаина сохта шуд.');
-  }catch(e){fail(e)}
+   $('qrMeta').textContent=`Дарси ${id} · Эътибор то: ${dateTime(qr.expires_at)}`;toast('QR-код сохта шуд.');
+  }catch(e){fail(e)}finally{button.disabled=false}
  };
  $('stopQR').onclick=async()=>{
   const id=Number($('qrLesson').value);
@@ -274,11 +283,20 @@ function attendance(){
  const rows=data.attendance;
  panel(`<div class="panel-card"><div class="panel-title"><h3>${isStaff()?'Иштироки донишҷӯён':'Таърихи иштироки ман'}</h3><span class="status ok">${rows.length} сабт</span></div>${rows.length?`<div class="table-wrap"><table><thead><tr><th>Ҷой</th><th>Донишҷӯ</th><th>Дарс</th><th>Сана ва вақт</th></tr></thead><tbody>${rows.map(a=>`<tr class="student-row ${rankTheme(studentRank(a.student_id))}"><td>${rankBadge(studentRank(a.student_id))}</td><td>${studentNameHtml(a.student_id,current?.full_name||'—')}</td><td>${a.lesson_id} — ${esc(lessonName(a.lesson_id))}</td><td>${dateTime(a.attended_at)}</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">Ҳоло сабти иштирок нест.</div>'}</div>`);
 }
+function announcementStaffActions(a){
+ const id=esc(a.id);
+ return `<div class="announcement-actions">
+  ${a.is_urgent?`<button class="btn secondary" data-ann-action="pin" data-ann-id="${id}">${a.is_pinned?'Аз боло гирифтан':'Ба боло гузоштан'}</button>`:''}
+  ${a.is_urgent||registrationEnabled(a)?`<button class="btn secondary" data-ann-action="toggle" data-ann-id="${id}">${a.is_active===false?'Фаъол кардан':'Хомӯш кардан'}</button>`:''}
+  ${!a.attendance_finalized_at?`<button class="btn secondary" data-ann-action="qr" data-ann-id="${id}">QR-коди хол</button>`:''}
+  <button class="btn danger" data-ann-action="delete" data-ann-id="${id}">Нест кардан</button>
+ </div>`;
+}
 function announcementCards(list,staff){
- return list.map(a=>`<div class="mini-card announcement-card ${a.is_urgent?'announcement-important':''}"><div class="announcement-title"><strong>${a.is_urgent?'🔥 ':''}${esc(a.title)}</strong>${a.is_pinned&&a.is_active!==false?'<span class="status ok">📌 Мустаҳкам</span>':''}${a.is_active===false?'<span class="status no">Хомӯш</span>':''}</div><p>${esc(a.body)}</p>${a.bonus_points?`<p>⭐ ${Number(a.bonus_points)} хол барои иштирок</p>`:''}${a.countdown_to?`<p class="muted">⏳ ${dateTime(a.countdown_to)}</p>`:''}<small>${esc(a.audience_university_id?universityName(a.audience_university_id):'Ҳама')} · ${dateTime(a.created_at)}</small>${registrationInfo(a)}${staff&&(a.is_urgent||registrationEnabled(a))?`<div class="announcement-actions">${a.is_urgent?`<button class="btn secondary" data-ann-action="pin" data-ann-id="${Number(a.id)}">${a.is_pinned?'Кушодани закреп':'Закрепить'}</button>`:''}<button class="btn danger" data-ann-action="toggle" data-ann-id="${Number(a.id)}">${a.is_active===false?'Фаъол кардан':'Хомӯш кардан'}</button></div>`:''}</div>`).join('');
+ return list.map(a=>`<div class="mini-card announcement-card ${a.is_urgent?'announcement-important':''}"><div class="announcement-title"><strong>${a.is_urgent?'🔥 ':''}${esc(a.title)}</strong>${a.is_pinned&&a.is_active!==false?'<span class="status ok">📌 Мустаҳкам</span>':''}${a.is_active===false?'<span class="status no">Хомӯш</span>':''}</div><p>${esc(a.body)}</p>${a.bonus_points?`<p>⭐ ${Number(a.bonus_points)} хол барои иштирок</p>`:''}${a.countdown_to?`<p class="muted">⏳ ${dateTime(a.countdown_to)}</p>`:''}<small>${esc(a.audience_university_id?universityName(a.audience_university_id):'Ҳама')} · ${dateTime(a.created_at)}</small>${registrationInfo(a)}${staff?announcementStaffActions(a):''}</div>`).join('');
 }
 function announcementList(){
- const list=isStaff()?data.announcements:data.announcements.filter(a=>a.is_active!==false);
+ const list=data.announcements.filter(a=>!a.deleted_at&&(isStaff()||a.is_active!==false));
  return list.length?announcementCards(list,isStaff()):'<div class="empty">Эълон нест.</div>';
 }
 const rosterLoads=new WeakMap();
@@ -292,14 +310,14 @@ function refreshEventRoster(target,id){
  button.disabled=true;
  if(!content.textContent)content.textContent='Рӯйхат бор мешавад…';
  const load=q('announcement_registrations',{
-  select:'student_id,created_at,profiles(full_name)',
+  select:'student_id,created_at,attended,profiles(full_name)',
   order:'created_at',secondaryOrder:'student_id',filter:['announcement_id',id]
  }).then(registrations=>{
   const rows=registrations.map((row,index)=>[
-   index+1,row.profiles?.full_name||'Донишҷӯ',rosterDateTime.format(new Date(row.created_at))
+   index+1,row.profiles?.full_name||'Донишҷӯ',rosterDateTime.format(new Date(row.created_at)),row.attended===true?'Ҳозир':row.attended===false?'Ғоиб':'—'
   ]);
   content.innerHTML=`<p><strong>Сабтшудагон: ${rows.length} нафар</strong></p>`+(rows.length
-   ? `<ol>${rows.map(([,name,time])=>`<li>${esc(name)} · ${esc(time)}</li>`).join('')}</ol>`
+   ? `<ol>${rows.map(([,name,time,attendance])=>`<li>${esc(name)} · ${esc(time)} · ${esc(attendance)}</li>`).join('')}</ol>`
    : '<p>Ҳоло касе сабт нашудааст.</p>');
   return rows;
  }).catch(error=>{
@@ -314,8 +332,12 @@ function refreshEventRoster(target,id){
 }
 function announcements(){
  const staff=isStaff();
- panel(`${staff?`<div class="panel-card"><h3>📢 Нашри эълон / хабари фаврӣ</h3><form id="announceForm" class="form-grid"><label class="full">Сарлавҳа<input name="title" minlength="2" maxlength="200" required placeholder="Масалан: РӮЗҲОИ НАЗДИК — ШАНБЕГӢ"></label><label class="full">Матни эълон<textarea name="body" rows="3" minlength="2" maxlength="5000" required></textarea></label><label>Сабти иштирок<select name="registration_mode"><option value="none">Танҳо эълон</option><option value="limited">Шумораи муайян</option><option value="all">Ҳамаи донишҷӯён</option></select></label><label id="participantLimitLabel" hidden>Шумораи ҷойҳо<input name="participant_limit" type="number" min="1" max="2147483647" step="1" placeholder="100" disabled></label><label>Аудитория<select name="audience"><option value="">Ҳама</option>${data.universities.map(u=>`<option value="${u.id}">${esc(u.name)}</option>`).join('')}</select></label><label>Сана ва вақти чорабинӣ<input type="datetime-local" name="countdown_to"></label><label>Хол барои чорабинӣ (ихтиёрӣ)<input type="number" name="bonus_points" min="0" max="100" value="0"></label><label class="check-label"><input type="checkbox" name="is_urgent" id="urgentCheck"> 🔥 Хабари фаврӣ</label><label class="check-label"><input type="checkbox" name="is_pinned" id="pinCheck"> 📌 Дар болои ҳама панелҳо нишон додан</label><button class="btn primary full">Нашр кардан</button></form><p class="hint">Барои ҳисобкунаки вақт, сана ва соатро муайян кунед. Сабти иштирок ба ҳамаи донишҷӯёни тасдиқшуда дастрас аст. Барои додани хол аз бахши «Холҳо» QR созед.</p></div>`:''}<div class="panel-card"><h3>Эълонҳо</h3><div id="announcementList">${announcementList()}</div></div>`);
+ panel(`${staff?`<div class="panel-card"><h3>📢 Нашри эълон / хабари фаврӣ</h3><form id="announceForm" class="form-grid"><label class="full">Сарлавҳа<input name="title" minlength="2" maxlength="200" required placeholder="Масалан: РӮЗҲОИ НАЗДИК — ШАНБЕГӢ"></label><label class="full">Матни эълон<textarea name="body" rows="3" minlength="2" maxlength="5000" required></textarea></label><label>Сабти иштирок<select name="registration_mode"><option value="none">Танҳо эълон</option><option value="limited">Шумораи муайян</option><option value="all">Ҳамаи донишҷӯён</option></select></label><label id="participantLimitLabel" hidden>Шумораи ҷойҳо<input name="participant_limit" type="number" min="1" max="2147483647" step="1" placeholder="100" disabled></label><label>Аудитория<select name="audience"><option value="">Ҳама</option>${data.universities.map(u=>`<option value="${u.id}">${esc(u.name)}</option>`).join('')}</select></label><label>Сана ва вақти чорабинӣ<input type="datetime-local" name="countdown_to"></label><label>Хол барои чорабинӣ (ихтиёрӣ)<input type="number" name="bonus_points" min="0" max="100" value="0"></label><label class="check-label"><input type="checkbox" name="is_urgent" id="urgentCheck"> 🔥 Хабари фаврӣ</label><label class="check-label"><input type="checkbox" name="is_pinned" id="pinCheck"> 📌 Дар болои ҳама панелҳо нишон додан</label><button class="btn primary full">Нашр кардан</button></form><p class="hint">Барои ҳисобкунаки вақт, сана ва соатро муайян кунед. Сабти иштирок ба ҳамаи донишҷӯёни тасдиқшуда дастрас аст. Барои холдиҳӣ рӯйхати иштирокчиён ё QR-коди холро кушоед.</p></div>`:''}<div class="panel-card"><h3>Эълонҳо</h3><div id="announcementList">${announcementList()}</div></div>`);
  $('announcementList').onclick=async e=>{
+  const action=e.target.closest('[data-ann-action]');
+  const takeAttendance=e.target.closest('[data-take-attendance]');
+  if(action&&staff){await changeAnnouncement(action);return}
+  if(takeAttendance&&staff){await openAttendanceRoster(takeAttendance);return}
   const join=e.target.closest('[data-join-event]');
   const roster=e.target.closest('[data-event-roster]');
   if(join){
@@ -350,7 +372,7 @@ function announcements(){
     const title=data.announcements.find(a=>String(a.id)===id)?.title||'чорабинӣ';
     const safeTitle=title.replace(/[^\p{L}\p{M}\p{N}]+/gu,'-').slice(0,70);
     downloadCsv(`ishtirok-${id}-${safeTitle}.csv`,[
-     ['№','Ному насаб','Сана ва вақти сабт (Душанбе)'],...rows
+     ['№','Ному насаб','Сана ва вақти сабт (Душанбе)','Иштирок'],...rows
     ]);
    }catch(error){fail(error)}
   }
@@ -379,13 +401,92 @@ function announcements(){
    const payload={registration_mode:mode,participant_limit:limit,title:String(f.get('title')).trim(),body:String(f.get('body')).trim(),audience_university_id:f.get('audience')?Number(f.get('audience')):null,created_by:current.id,is_urgent:urgent,is_pinned:f.has('is_pinned'),countdown_to:when?new Date(when).toISOString():null,bonus_points:points,is_active:true};
    try{updateBusy(e.target,true);const {error}=await client.from('announcements').insert(payload);if(error)throw error;await refresh('announcements');toast('Эълон нашр шуд.')}catch(ex){fail(ex)}finally{updateBusy(e.target,false)}
   };
-  $('panel').querySelectorAll('[data-ann-action]').forEach(btn=>btn.onclick=async()=>{
-   const id=Number(btn.dataset.annId),item=data.announcements.find(a=>Number(a.id)===id);if(!item)return;
-   const patch=btn.dataset.annAction==='pin'?{is_pinned:!item.is_pinned,is_urgent:true}:{is_active:item.is_active===false};
-   if(patch.is_pinned&&item.countdown_to&&secondsLeft(item.countdown_to)===0){toast('Муҳлати ин эълон гузашт. Эълони нав созед.');return}
-   try{btn.disabled=true;const {error}=await client.from('announcements').update(patch).eq('id',id);if(error)throw error;await refresh('announcements');toast('Эълон нав шуд.')}catch(ex){fail(ex);btn.disabled=false}
-  });
  }
+}
+async function changeAnnouncement(button){
+ const id=button.dataset.annId, action=button.dataset.annAction;
+ const item=data.announcements.find(a=>String(a.id)===id&&!a.deleted_at);
+ if(!item)return;
+ if(action==='qr'){
+  renderTabs('points');
+  const form=$('eventPointsForm');
+  form.elements.announcement.value=id;
+  form.elements.announcement.onchange();
+  form.elements.minutes.focus();
+  return;
+ }
+ if(action==='delete'&&!confirm(`Эълони «${item.title}» аз сайт нест карда шавад? Таърихи иштирок ва холҳо нигоҳ дошта мешавад.`))return;
+ const patch=action==='pin'?{is_pinned:!item.is_pinned,is_urgent:true}:{is_active:item.is_active===false};
+ if(patch.is_pinned&&item.countdown_to&&secondsLeft(item.countdown_to)===0){toast('Муҳлати ин эълон гузашт.');return}
+ button.disabled=true;
+ try{
+  const {error}=action==='delete'
+   ?await client.rpc('archive_payravon_announcement',{p_announcement:id})
+   :await client.from('announcements').update(patch).eq('id',id).is('deleted_at',null);
+  if(error)throw error;
+  await refresh('announcements');
+  toast(action==='delete'?'Эълон нест шуд.':'Эълон нав шуд.');
+ }catch(error){fail(error)}finally{button.disabled=false}
+}
+async function openAttendanceRoster(button){
+ const id=button.dataset.takeAttendance;
+ const event=data.announcements.find(a=>String(a.id)===id);
+ if(!event||event.attendance_finalized_at)return;
+ button.disabled=true;
+ try{
+  const rows=await q('announcement_registrations',{
+   select:'student_id,profiles(full_name,role,status)',order:'created_at',secondaryOrder:'student_id',
+   filter:['announcement_id',id]
+  });
+  if(!button.isConnected)return;
+  if(!rows.length){toast('Ҳоло касе сабти ном накардааст.');return}
+  const box=document.createElement('dialog');
+  box.className='roster-dialog';
+  if(document.querySelector('.roster-dialog'))return;
+  box.setAttribute('aria-labelledby','rosterTitle');
+  box.innerHTML=`<form><h2 id="rosterTitle">${esc(event.title)}</h2>
+   <p>✓ Ҳозир · × Ғоиб. Барои ҳар ҳозир ${Number(event.bonus_points)} хол.</p>
+   <p data-roster-total aria-live="polite"></p>
+   <div class="roster-choices">${rows.map(row=>{
+    const eligible=row.profiles?.role==='student'&&row.profiles?.status==='approved';
+    return `<label class="roster-choice"><input name="present" type="checkbox" value="${esc(row.student_id)}" ${eligible?'checked':'disabled'}><span class="roster-mark" aria-hidden="true"></span><span>${esc(row.profiles?.full_name||'Донишҷӯ')}${eligible?'':' (ғайрифаъол)'}</span></label>`;
+   }).join('')}</div>
+   <p class="danger-text" data-roster-error role="alert" hidden></p>
+   <div class="actions"><button class="btn primary">Сабти иштирок ва хол</button><button type="button" class="btn secondary" data-close>Пӯшидан</button></div></form>`;
+  document.body.appendChild(box);
+  const form=box.querySelector('form');
+  let saving=false;
+  box.addEventListener('cancel',e=>{if(saving)e.preventDefault()});
+  const selected=()=>new FormData(form).getAll('present');
+  const showTotal=()=>{const count=selected().length;box.querySelector('[data-roster-total]').textContent=`Ҳозир: ${count} · Ғоиб: ${rows.length-count}`};
+  form.onchange=showTotal;
+  showTotal();
+  box.querySelector('[data-close]').onclick=()=>{if(!saving)box.close()};
+  box.addEventListener('close',()=>box.remove(),{once:true});
+  form.onsubmit=async e=>{
+   e.preventDefault();
+   if(saving)return;
+   const present=selected();
+   if(!confirm(`${present.length} ҳозир, ${rows.length-present.length} ғоиб. Сабти ном баста мешавад. Тасдиқ мекунед?`))return;
+   saving=true;
+   const status=box.querySelector('[data-roster-error]');
+   status.hidden=true;
+   updateBusy(form,true);
+   try{
+    const {data:awarded,error}=await client.rpc('finalize_payravon_roster',{
+     p_announcement:id,p_roster:rows.map(row=>row.student_id),p_present:present
+    });
+    if(error)throw error;
+    box.close();
+    await refresh('announcements');
+    toast(`Иштирок тасдиқ шуд. ${awarded} нафар хол гирифтанд.`);
+   }catch(error){
+    if(box.open){status.textContent=error.message||'Сабт иҷро нашуд.';status.hidden=false}
+    else fail(error);
+   }finally{saving=false;updateBusy(form,false)}
+  };
+  box.showModal();
+ }catch(error){fail(error)}finally{button.disabled=false}
 }
 function getReport(){
  const completed=data.lessons.filter(l=>l.status==='completed'&&l.completed_at);
@@ -426,8 +527,30 @@ function showListenerProfile(id){
  const row=getReport().find(x=>x.id===id);
  const history=data.points.filter(x=>x.student_id===id);
  const box=document.createElement('div');box.className='profile-overlay';
- box.innerHTML=`<div class="profile-sheet" role="dialog" aria-modal="true" aria-label="Маълумоти шунаванда"><button class="btn ghost profile-close" type="button">✕ Пӯшидан</button><h2>Маълумоти шунаванда</h2><div class="profile-facts"><div><h2>${esc(s.full_name)}</h2><span class="status">${esc(s.status)}</span></div><div><p><b>Донишгоҳ:</b> ${esc(universityName(s.university_id))}</p><p><b>Курс:</b> ${esc(s.course)}</p><p><b>Телефон:</b> ${esc(s.phone)}</p><p><b>Санаи тасдиқ:</b> ${dateTime(s.approved_at)}</p></div></div><div class="profile-metrics"><div><small>Холҳо</small><b>${row?.points??0}</b></div><div><small>Иштирок (QR)</small><b>${row?.present??0}</b></div><div><small>Ғоиб</small><b>${row?.absent??0}</b></div></div><h3>Таърихи холҳо</h3><div class="table-wrap"><table><thead><tr><th>Хол</th><th>Сабаб</th><th>Сана</th></tr></thead><tbody>${history.map(h=>`<tr><td>+${Number(h.points)}</td><td>${esc(h.reason)}</td><td>${dateTime(h.created_at)}</td></tr>`).join('')||'<tr><td colspan="3">Ҳоло хол нест</td></tr>'}</tbody></table></div><p class="hint">Паролҳо дар Supabase Auth махфӣ нигоҳ дошта мешаванд ва ба админ нишон дода намешаванд. Барои иваз кардани парол аз барқарорсозии бехатар истифода баред.</p></div>`;
+ box.innerHTML=`<div class="profile-sheet" role="dialog" aria-modal="true" aria-label="Маълумоти шунаванда"><button class="btn ghost profile-close" type="button">✕ Пӯшидан</button><h2>Маълумоти шунаванда</h2><div class="profile-facts"><div><h2>${esc(s.full_name)}</h2><span class="status">${esc(s.status)}</span><div class="actions">${s.status==='approved'?'<button type="button" class="btn secondary" data-adjust-student>Додан / кам кардани хол</button> <button type="button" class="btn danger" data-remove-student>Нест кардан</button>':''}${role()==='super_admin'?'<button type="button" class="btn secondary" data-recover-student>Барқарор кардани парол</button>':''}</div></div><div><p><b>Донишгоҳ:</b> ${esc(universityName(s.university_id))}</p><p><b>Курс:</b> ${esc(s.course)}</p><p><b>Телефон:</b> ${esc(s.phone)}</p><p><b>Санаи тасдиқ:</b> ${dateTime(s.approved_at)}</p></div></div><div class="profile-metrics"><div><small>Холҳо</small><b>${studentPoints(s.id)}</b></div><div><small>Иштирок (QR)</small><b>${row?.present??0}</b></div><div><small>Ғоиб</small><b>${row?.absent??0}</b></div></div><h3>Таърихи холҳо</h3><div class="table-wrap"><table><thead><tr><th>Хол</th><th>Сабаб</th><th>Сана</th></tr></thead><tbody>${history.map(h=>`<tr><td>${signedPoints(h.points)}</td><td>${esc(h.reason)}</td><td>${dateTime(h.created_at)}</td></tr>`).join('')||'<tr><td colspan="3">Ҳоло хол нест</td></tr>'}</tbody></table></div></div>`;
  document.body.appendChild(box);const close=()=>box.remove();box.querySelector('.profile-close').onclick=close;box.addEventListener('click',e=>{if(e.target===box)close()});box.querySelector('.profile-close').focus();
+ box.querySelector('[data-adjust-student]')?.addEventListener('click',()=>{
+  close();renderTabs('points');const form=$('pointsForm');
+  form.elements.student.value=s.id;form.elements.operation.focus();
+  form.scrollIntoView({block:'center'});
+ });
+ box.querySelector('[data-remove-student]')?.addEventListener('click',async e=>{
+  const button=e.currentTarget;button.disabled=true;
+  try{if(await changeStudent(s.id,'remove'))close()}finally{button.disabled=false}
+ });
+ box.querySelector('[data-recover-student]')?.addEventListener('click',async e=>{
+  if(!confirm(`Ба почтаи «${s.full_name}» пайванди барқарорсозӣ фиристода шавад?`))return;
+  const button=e.currentTarget;button.disabled=true;
+  try{
+   const {error}=await client.functions.invoke('recover-student-password',{body:{studentId:s.id}});
+   if(error){
+    const response=error.context;
+    const detail=await response?.json?.().catch(()=>null);
+    throw new Error(detail?.message||'Пайванди барқарорсозӣ фиристода нашуд.');
+   }
+   toast('Пайванди барқарорсозӣ ба email фиристода шуд.');
+  }catch(error){fail(error)}finally{button.disabled=false}
+ });
 }
 function settings(){
  if(role()!=='super_admin')return;
@@ -450,16 +573,18 @@ function settings(){
   try{b.disabled=true;const {error}=await client.rpc('set_staff_role',{p_user:person.id,p_role:'student'});if(error)throw error;await refresh('settings');toast('Ҳуқуқи Admin бекор шуд.')}catch(e){fail(e);b.disabled=false}
  });
 }
+function signedPoints(points){const value=Number(points);return value>0?'+'+value:String(value)}
 function eventPointsPanel(){
- const options=data.announcements.map(a=>`<option value="${esc(a.id)}">${esc(a.title)} · ${esc(dateTime(a.created_at))}</option>`).join('');
+ const options=data.announcements.filter(a=>!a.deleted_at&&!a.attendance_finalized_at).map(a=>`<option value="${esc(a.id)}">${esc(a.title)} · ${esc(dateTime(a.created_at))}</option>`).join('');
  return `<div class="panel-card"><h3>QR-код барои холҳои чорабинӣ</h3>
   <form id="eventPointsForm" class="form-grid">
    <label>Эълон<select name="announcement"><option value="">Чорабинии бе эълон</option>${options}</select></label>
    <label>Хол (1–100)<input type="number" name="points" min="1" max="100" value="7" required></label>
+   <label>Муҳлати QR (дақиқа)<input type="number" name="minutes" min="1" max="1440" step="1" value="20" required></label>
    <label class="full" id="eventReasonLabel">Номи чорабинӣ<input name="reason" minlength="2" maxlength="300" required></label>
    <button class="btn primary full">Сохтани QR-код</button>
   </form>
-  <p class="hint">QR-код 20 дақиқа эътибор дорад. Донишҷӯ онро аз бахши «Скан кардани QR» мехонад. Барои чорабинии бе эълон ба ҳама донишҷӯёни тасдиқшудае, ки QR-ро скан мекунанд, хол дода мешавад.</p>
+  <p class="hint">Донишҷӯ QR-кодро аз бахши «Скан кардани QR» мехонад. Барои чорабинии бе эълон ба ҳама донишҷӯёни тасдиқшудае, ки QR-ро скан мекунанд, хол дода мешавад.</p>
   <div id="eventPointsOutput" hidden><p id="eventPointsMeta" role="status"></p><div id="eventPointsCode"></div></div>
  </div>`;
 }
@@ -479,7 +604,8 @@ function bindEventPointsForm(){
   try{
    updateBusy(form,true);
    const {data:qr,error}=await client.rpc('make_event_points_qr',{
-    p_announcement:fields.get('announcement')?Number(fields.get('announcement')):null,
+    p_announcement:fields.get('announcement')||null,
+    p_minutes:Number(fields.get('minutes')),
     p_points:Number(fields.get('points')),
     p_reason:fields.get('reason')?.trim()||null
    });
@@ -498,7 +624,7 @@ function bindEventPointsForm(){
 function renderPointsSummary(){
  const students=rankedStudents();
  const summary=$('pointsSummary');
- summary.innerHTML=`<div class="panel-card"><div class="panel-title"><h3>Ҷамъи холҳои донишҷӯён</h3><button class="btn secondary" type="button" id="refreshPoints">Нав кардани холҳо</button></div><div class="table-wrap"><table><thead><tr><th>Ҷой</th><th>Донишҷӯ</th><th>Хол</th></tr></thead><tbody>${students.map(s=>`<tr class="student-row ${rankTheme(studentRank(s.id))}"><td>${rankBadge(studentRank(s.id))}</td><td>${studentNameHtml(s.id,s.full_name)}</td><td>${studentPoints(s.id)}</td></tr>`).join('')}</tbody></table></div></div><div class="panel-card"><h3>Таърихи холҳо</h3><div class="table-wrap"><table><thead><tr><th>Донишҷӯ</th><th>Хол</th><th>Сабаб</th><th>Сана</th></tr></thead><tbody>${data.points.map(p=>`<tr><td>${studentNameHtml(p.student_id)}</td><td>+${Number(p.points)}</td><td>${esc(p.reason)}</td><td>${dateTime(p.created_at)}</td></tr>`).join('')}</tbody></table></div></div>`;
+ summary.innerHTML=`<div class="panel-card"><div class="panel-title"><h3>Ҷамъи холҳои донишҷӯён</h3><button class="btn secondary" type="button" id="refreshPoints">Нав кардани холҳо</button></div><div class="table-wrap"><table><thead><tr><th>Ҷой</th><th>Донишҷӯ</th><th>Хол</th></tr></thead><tbody>${students.map(s=>`<tr class="student-row ${rankTheme(studentRank(s.id))}"><td>${rankBadge(studentRank(s.id))}</td><td>${studentNameHtml(s.id,s.full_name)}</td><td>${studentPoints(s.id)}</td></tr>`).join('')}</tbody></table></div></div><div class="panel-card"><h3>Таърихи холҳо</h3><div class="table-wrap"><table><thead><tr><th>Донишҷӯ</th><th>Хол</th><th>Сабаб</th><th>Сана</th></tr></thead><tbody>${data.points.map(p=>`<tr><td>${studentNameHtml(p.student_id)}</td><td>${signedPoints(p.points)}</td><td>${esc(p.reason)}</td><td>${dateTime(p.created_at)}</td></tr>`).join('')}</tbody></table></div></div>`;
  $('refreshPoints').onclick=async e=>{
   const button=e.currentTarget;
   button.disabled=true;
@@ -511,13 +637,31 @@ function renderPointsSummary(){
 function pointsPage(){
  if(!isStaff())return;
  const students=rankedStudents();
- panel(`${eventPointsPanel()}<div class="panel-card"><h3>Додани хол барои чорабинӣ ё ҷамъомад</h3><p class="muted">Ҳар QR-и нав барои як дарс худкор 3 хол медиҳад. Барои кори иловагӣ метавонед хол илова кунед; сабаб ва номи диҳанда сабт мешаванд.</p>${students.length?`<form id="pointsForm" class="form-grid"><label>Донишҷӯ<select name="student" required>${students.map(s=>`<option value="${esc(s.id)}">${esc(s.full_name)}</option>`).join('')}</select></label><label>Хол (1–100)<input type="number" name="points" min="1" max="100" value="3" required></label><label class="full">Сабаби додани хол<input name="reason" minlength="5" maxlength="300" required placeholder="Масалан: иштирок дар чорабинӣ"></label><button class="btn primary full">Хол илова кардан</button></form>`:'<p>Донишҷӯи тасдиқшуда нест.</p>'}</div><div id="pointsSummary"></div>`);
+ panel(`${eventPointsPanel()}<div class="panel-card"><h3>Додан ё кам кардани хол</h3><p class="muted">Ҳар QR-и нав барои як дарс худкор 3 хол медиҳад. Барои кори иловагӣ метавонед хол илова кунед; сабаб ва номи диҳанда сабт мешаванд.</p>${students.length?`<form id="pointsForm" class="form-grid"><label>Донишҷӯ<select name="student" required>${students.map(s=>`<option value="${esc(s.id)}">${esc(s.full_name)}</option>`).join('')}</select></label><label>Амалиёт<select name="operation"><option value="award">Илова кардан</option><option value="deduct">Кам кардан</option></select></label><label>Хол (1–100)<input type="number" name="points" min="1" max="100" value="3" required></label><label class="full">Сабаб<input name="reason" minlength="5" maxlength="300" required placeholder="Масалан: иштирок дар чорабинӣ"></label><button class="btn primary full">Сабт кардан</button></form>`:'<p>Донишҷӯи тасдиқшуда нест.</p>'}</div><div id="pointsSummary"></div>`);
  bindEventPointsForm();
  renderPointsSummary();
+ let deductionRequest;
  if(students.length)$('pointsForm').onsubmit=async e=>{
   e.preventDefault();const f=new FormData(e.target),v=Number(f.get('points'));
   if(!Number.isInteger(v)||v<1||v>100){toast('Хол аз 1 то 100 бошад.');return}
-  try{updateBusy(e.target,true);const {error}=await client.rpc('award_manual_points',{p_student:f.get('student'),p_points:v,p_reason:String(f.get('reason')).trim()});if(error)throw error;await refresh('points');toast('Холҳо сабт шуданд.')}catch(ex){fail(ex)}finally{updateBusy(e.target,false)}
+  const deduction=f.get('operation')==='deduct';
+  const reason=String(f.get('reason')).trim();
+  if(reason.length<5){toast('Сабабро бо на камтар аз 5 аломат нависед.');return}
+  const params={p_student:f.get('student'),p_points:v,p_reason:reason};
+  if(deduction){
+   const student=students.find(s=>s.id===params.p_student);
+   if(!confirm(`Аз «${student.full_name}» ${v} хол кам карда шавад?`))return;
+   const signature=JSON.stringify(params);
+   if(deductionRequest?.signature!==signature)deductionRequest={signature,id:crypto.randomUUID()};
+   params.p_request=deductionRequest.id;
+  }
+  try{
+   updateBusy(e.target,true);
+   const {error}=await client.rpc(deduction?'deduct_payravon_points':'award_manual_points',params);
+   if(error)throw error;
+   await refresh('points');
+   toast(deduction?'Хол кам карда шуд.':'Хол илова шуд.');
+  }catch(ex){fail(ex)}finally{updateBusy(e.target,false)}
  };
 }
 function myPage(){
@@ -527,7 +671,7 @@ function myPage(){
  const present=eligible.filter(l=>attended.has(l.id)).length,absent=eligible.length-present;
  const allPresent=attended.size;
  const pct=eligible.length?Math.round(present*100/eligible.length):0;
- panel(`<div class="grid-cards student-summary-grid"><div class="mini-card"><small>Холҳои ман</small><b>${studentPoints(current.id)}</b></div><div class="mini-card"><small>Ғоиб</small><b>${absent}</b></div><div class="mini-card"><small>Рейтинг</small><b id="personalRank">—</b></div><div class="mini-card"><small>Дарси иштирок карда</small><b>${allPresent}</b></div></div><div class="panel-card"><h3>Маълумоти шахсии ман</h3><p><b>Ному насаб:</b> ${esc(current.full_name)}</p><p><b>Телефон:</b> ${esc(current.phone)}</p><p><b>Донишгоҳ:</b> ${esc(universityName(current.university_id))}</p><p><b>Курс:</b> ${esc(current.course)}</p><p><b>Ҳолат:</b> ${current.status==='approved'?'Тасдиқшуда':esc(current.status)}</p></div><div class="panel-card"><h3>Графики иштирок</h3><p class="muted">Фоизи иштирок дар дарсҳои анҷомёфтаи баъди тасдиқи ҳисоб: ${eligible.length?pct+'%':'Ҳоло дарси ҳисобшаванда нест'}</p><div class="bar-chart"><div class="bar-row"><span>Ҳозир (${allPresent})</span><div class="bar-track"><div class="bar-fill present" style="width:${pct}%"></div></div></div><div class="bar-row"><span>Ғоиб (${absent})</span><div class="bar-track"><div class="bar-fill absent" style="width:${eligible.length?100-pct:0}%"></div></div></div></div><h3>Натиҷа аз рӯйи дарс</h3><div class="lesson-chart">${data.lessons.map(l=>{const eligibleLesson=eligible.some(x=>x.id===l.id);const state=attended.has(l.id)?'present':eligibleLesson?'absent':'pending';return `<div class="lesson-dot ${state}" title="${esc(l.title)}: ${state==='present'?'Иштирок':state==='absent'?'Ғоиб':'Ҳоло ҳисоб намешавад'}">${l.id}</div>`}).join('')}</div><p class="hint">Сабз — QR сабт шудааст; сурх — дарси анҷомёфта бе сабти иштирок; хокистарӣ — ҳоло ҳисоб намешавад. Агар скан хатогӣ дода бошад, ба админ муроҷиат кунед.</p></div><div class="panel-card"><h3>Таърихи холҳои ман</h3>${data.points.length?`<div class="table-wrap"><table><thead><tr><th>Хол</th><th>Сабаб</th><th>Сана</th></tr></thead><tbody>${data.points.map(p=>`<tr><td>+${Number(p.points)}</td><td>${esc(p.reason)}</td><td>${dateTime(p.created_at)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Ҳоло хол нест.</p>'}</div>`);
+ panel(`<div class="grid-cards student-summary-grid"><div class="mini-card"><small>Холҳои ман</small><b>${studentPoints(current.id)}</b></div><div class="mini-card"><small>Ғоиб</small><b>${absent}</b></div><div class="mini-card"><small>Рейтинг</small><b id="personalRank">—</b></div><div class="mini-card"><small>Дарси иштирок карда</small><b>${allPresent}</b></div></div><div class="panel-card"><h3>Маълумоти шахсии ман</h3><p><b>Ному насаб:</b> ${esc(current.full_name)}</p><p><b>Телефон:</b> ${esc(current.phone)}</p><p><b>Донишгоҳ:</b> ${esc(universityName(current.university_id))}</p><p><b>Курс:</b> ${esc(current.course)}</p><p><b>Ҳолат:</b> ${current.status==='approved'?'Тасдиқшуда':esc(current.status)}</p></div><div class="panel-card"><h3>Графики иштирок</h3><p class="muted">Фоизи иштирок дар дарсҳои анҷомёфтаи баъди тасдиқи ҳисоб: ${eligible.length?pct+'%':'Ҳоло дарси ҳисобшаванда нест'}</p><div class="bar-chart"><div class="bar-row"><span>Ҳозир (${allPresent})</span><div class="bar-track"><div class="bar-fill present" style="width:${pct}%"></div></div></div><div class="bar-row"><span>Ғоиб (${absent})</span><div class="bar-track"><div class="bar-fill absent" style="width:${eligible.length?100-pct:0}%"></div></div></div></div><h3>Натиҷа аз рӯйи дарс</h3><div class="lesson-chart">${data.lessons.map(l=>{const eligibleLesson=eligible.some(x=>x.id===l.id);const state=attended.has(l.id)?'present':eligibleLesson?'absent':'pending';return `<div class="lesson-dot ${state}" title="${esc(l.title)}: ${state==='present'?'Иштирок':state==='absent'?'Ғоиб':'Ҳоло ҳисоб намешавад'}">${l.id}</div>`}).join('')}</div><p class="hint">Сабз — QR сабт шудааст; сурх — дарси анҷомёфта бе сабти иштирок; хокистарӣ — ҳоло ҳисоб намешавад. Агар скан хатогӣ дода бошад, ба админ муроҷиат кунед.</p></div><div class="panel-card"><h3>Таърихи холҳои ман</h3>${data.points.length?`<div class="table-wrap"><table><thead><tr><th>Хол</th><th>Сабаб</th><th>Сана</th></tr></thead><tbody>${data.points.map(p=>`<tr><td>${signedPoints(p.points)}</td><td>${esc(p.reason)}</td><td>${dateTime(p.created_at)}</td></tr>`).join('')}</tbody></table></div>`:'<p class="muted">Ҳоло хол нест.</p>'}</div>`);
 }
 async function loadPersonalRank(){
  if(role()!=='student')return;
@@ -550,7 +694,7 @@ function accountSettings(){
 function closeMobileMenu(){document.body.classList.remove('mobile-nav-open');$('menuToggle')?.setAttribute('aria-expanded','false');$('menuToggle')?.setAttribute('aria-label','Кушодани меню')}
 $('menuToggle').onclick=()=>{const isOpen=document.body.classList.toggle('mobile-nav-open');$('menuToggle').setAttribute('aria-expanded',String(isOpen));$('menuToggle').setAttribute('aria-label',isOpen?'Пӯшидани меню':'Кушодани меню')};
 $('navBackdrop').onclick=closeMobileMenu;
-async function logout(){closeMobileMenu();try{if(client)await client.auth.signOut()}catch(e){console.error(e)}current=null;$('logoutBtn').hidden=true;$('roleLabel').textContent='Кушодани система';activeTab='home';view('welcome')}
+async function logout(){closeMobileMenu();closeStaffSearch();try{if(client)await client.auth.signOut()}catch(e){console.error(e)}current=null;$('logoutBtn').hidden=true;$('roleLabel').textContent='Кушодани система';activeTab='home';view('welcome')}
 $('logoutBtn').onclick=logout;$('holdLogout').onclick=logout;
 document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>view(b.dataset.view)));
 $('registerForm').onsubmit=async e=>{
@@ -578,6 +722,23 @@ async function init(){
  if(!client){view('setup');return}
  try{await getUniversities();await loadCurrent()}catch(e){fail(e);view('welcome')}
 }
+if(client)client.auth.onAuthStateChange(event=>{
+ if(event!=='PASSWORD_RECOVERY')return;
+ recovering=true;
+ view('recovery');
+});
+$('recoveryForm').onsubmit=async e=>{
+ e.preventDefault();
+ if(!recovering)return;
+ const form=e.target;
+ try{
+  updateBusy(form,true);
+  const {error}=await client.auth.updateUser({password:new FormData(form).get('password')});
+  if(error)throw error;
+  form.reset();recovering=false;
+  await logout();view('login');toast('Пароли нав сабт шуд.');
+ }catch(error){fail(error)}finally{updateBusy(form,false)}
+};
 init();
 // Refresh visible staff reports while other students scan on different devices.
 setInterval(async()=>{
@@ -621,13 +782,38 @@ setInterval(async()=>{
  }catch(error){console.warn('Announcement polling failed',error)}
 },30000);
 
-// Staff-only desktop sidebar toggle. No changes to authentication or Supabase requests.
-const desktopMenuToggle = document.getElementById('desktopMenuToggle');
-if (desktopMenuToggle) {
- desktopMenuToggle.addEventListener('click', () => {
-   const collapsed = document.body.classList.toggle('sidebar-collapsed');
-   desktopMenuToggle.setAttribute('aria-expanded', String(!collapsed));
-   desktopMenuToggle.setAttribute('aria-label', collapsed ? 'Кушодани меню' : 'Пӯшидани меню');
-   desktopMenuToggle.title = collapsed ? 'Кушодани меню' : 'Пӯшидани меню';
- });
+function closeStaffSearch(){
+ $('staffSearchBox').hidden=true;
+ $('staffSearchToggle').setAttribute('aria-expanded','false');
+ $('staffSearchInput').value='';
+ $('staffSearchResults').replaceChildren();
 }
+function normalizeName(value){
+ return String(value||'').normalize('NFC').toLocaleLowerCase().trim();
+}
+$('staffSearchToggle').onclick=()=>{
+ if(!$('staffSearchBox').hidden){closeStaffSearch();return}
+ if(!isStaff())return;
+ $('staffSearchBox').hidden=false;
+ $('staffSearchToggle').setAttribute('aria-expanded','true');
+ $('staffSearchInput').focus();
+};
+$('staffSearchInput').oninput=()=>{
+ const query=normalizeName($('staffSearchInput').value);
+ const results=$('staffSearchResults');
+ if(!query||!isStaff()){results.replaceChildren();return}
+ const matches=data.students.filter(student=>student.role==='student'&&
+  query.split(/\s+/).every(part=>normalizeName(student.full_name).includes(part)));
+ results.innerHTML=matches.length?matches.slice(0,12).map(student=>`<button type="button" class="btn ghost" data-search-student="${esc(student.id)}">${esc(student.full_name)}<small>${esc(universityName(student.university_id))} · ${esc(student.phone||'—')}</small></button>`).join('')+
+ (matches.length>12?'<p class="hint">Барои натиҷаҳои камтар номро пурратар нависед.</p>':''):'<p class="hint">Донишҷӯ ёфт нашуд.</p>';
+};
+$('staffSearchResults').onclick=e=>{
+ const button=e.target.closest('[data-search-student]');
+ if(!button||!isStaff())return;
+ closeStaffSearch();
+ showListenerProfile(button.dataset.searchStudent);
+};
+document.addEventListener('click',e=>{if(!$('staffSearchBox').hidden&&!$('staffSearch').contains(e.target))closeStaffSearch()});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&!$('staffSearchBox').hidden){closeStaffSearch();$('staffSearchToggle').focus()}
+});
