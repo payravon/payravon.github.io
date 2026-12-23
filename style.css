@@ -114,3 +114,8 @@ body #dashboard .dashboard-tools .menu-toggle{z-index:auto}
 .roster-mark::after{content:"×"}
 .roster-choice input:checked + .roster-mark{color:var(--green)}
 .roster-choice input:checked + .roster-mark::after{content:"✓"}
+.avatar:not([hidden]){display:block;width:84px;height:84px;border-radius:50%;object-fit:cover;margin-bottom:12px;border:2px solid #c6d9ed}#profileForm input{min-width:0;max-width:100%}#forgotBtn{margin-top:12px}
+.name-photo{display:inline-flex;align-items:center;max-width:100%;vertical-align:middle}
+.name-photo>student-avatar:empty{display:block;width:0;height:1px}
+.name-photo>student-avatar:not(:empty),#dashAvatar:not([hidden]){display:block;margin:0 0 0 8px;flex:none}
+student-avatar img,#dashAvatar:not([hidden]){display:block;width:32px;height:32px;border-radius:50%;object-fit:cover;box-shadow:0 0 0 1px #c6d9ed}
