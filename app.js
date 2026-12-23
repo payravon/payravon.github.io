@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(message){const n=$('toast');n.textContent=message;n.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>n.classList.remove('show'),3800)}
-function view(name){if(name!=='dashboard'&&document.body.classList.contains('mobile-nav-open'))closeMobileMenu();['setup','welcome','register','login','hold','recovery','dashboard'].forEach(x=>$(x).classList.toggle('hidden',x!==name))}
+function view(name){if(name!=='dashboard'&&document.body.classList.contains('mobile-nav-open'))closeMobileMenu();['setup','welcome','register','login','forgot','hold','recovery','dashboard'].forEach(x=>$(x).classList.toggle('hidden',x!==name))}
 function fail(err){
  console.error('Payravon API error', err);
  const code = String(err?.code || '').toLowerCase();
@@ -67,7 +67,7 @@ const dataLoaders={
   return count??0;
  },
  announcements:()=>q('announcements',{order:'id',ascending:false}),
- students:()=>isStaff()?q('profiles',{order:'created_at',secondaryOrder:'id',ascending:false}):[current],
+ students:()=>isStaff()?q('profiles',{select:'id,full_name,phone,university_id,course,role,status,approved_at,excluded_at,created_at,updated_at',order:'created_at',secondaryOrder:'id',ascending:false}):[current],
  registrations:()=>isStaff()?[]:q('announcement_registrations',{order:'announcement_id'}),
  warnings:async()=>{
   if(!isStaff())return [];
@@ -122,6 +122,7 @@ async function loadCurrent(){
   if(error){fail(error);view('welcome');return}
   if(current?.id!==profile.id||current?.role!==profile.role)resetDashboardData();
   current=profile;
+  showAvatar($('dashAvatar'),profile.avatar);
   $('logoutBtn').hidden=false;
   $('roleLabel').textContent=roleText(profile.role);
   if(profile.role==='student'&&profile.status!=='approved'){
@@ -228,8 +229,8 @@ function renderUrgentBanner(){
 async function renderTabs(tab='home'){
  if(!current)return;activeTab=tab;
  const request=++tabRequest;
- const studentTabs=[['home','Асосӣ'],['my','Саҳифаи ман'],['lessons','Дарсҳо'],['scan','Скан кардани QR'],['attendance','Иштироки ман'],['announcements','Эълонҳо'],['account','Логин ва парол']];
- const staffTabs=[['home','Асосӣ'],['students',`Шунавандагони курс${data.warnings.length?' ('+data.warnings.length+')':''}`],['lessons','30 дарс'],['qr','QR-коди дарс'],['attendance','Иштирок'],['announcements','Эълонҳо'],['reports','Ҳисобот'],['points','Холҳо'],['account','Логин ва парол']];
+ const studentTabs=[['home','Асосӣ'],['my','Саҳифаи ман'],['lessons','Дарсҳо'],['scan','Скан кардани QR'],['attendance','Иштироки ман'],['announcements','Эълонҳо'],['account','Профил ва парол']];
+ const staffTabs=[['home','Асосӣ'],['students',`Шунавандагони курс${data.warnings.length?' ('+data.warnings.length+')':''}`],['lessons','30 дарс'],['qr','QR-коди дарс'],['attendance','Иштирок'],['announcements','Эълонҳо'],['reports','Ҳисобот'],['points','Холҳо'],['account','Профил ва парол']];
  if(role()==='super_admin')staffTabs.splice(staffTabs.findIndex(t=>t[0]==='account'),0,['settings','Танзимот']);
  const tabs=role()==='student'?studentTabs:staffTabs;
  if(!tabs.some(t=>t[0]===tab)){tab='home';activeTab='home'}
@@ -762,8 +763,75 @@ async function loadPersonalRank(){
  const el=document.getElementById('personalRank');if(!el)return;
  try{const {data:rank,error}=await client.rpc('my_course_rank');if(error)throw error;const value=Array.isArray(rank)?rank[0]?.rank:rank?.rank??rank;if(Number.isInteger(Number(value))&&Number(value)>0)el.textContent='№'+Number(value);else el.textContent='—';}catch(e){console.info('Рейтинг RPC ҳоло насб нашудааст',e?.message);el.title='Барои рейтинг функсияи бехатари my_course_rank лозим аст';}
 }
+function showAvatar(img,src){
+ img.hidden=!src;
+ if(src)img.src=src;
+ else img.removeAttribute('src');
+}
+async function compressAvatar(file){
+ if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>8*1024*1024)
+  throw new Error('Акс бояд JPG, PNG ё WebP ва то 8 МБ бошад.');
+ const bitmap=await createImageBitmap(file);
+ try{
+  const canvas=document.createElement('canvas');
+  canvas.width=canvas.height=224;
+  const ctx=canvas.getContext('2d'),side=Math.min(bitmap.width,bitmap.height);
+  ctx.fillStyle='white';ctx.fillRect(0,0,224,224);
+  ctx.drawImage(bitmap,(bitmap.width-side)/2,(bitmap.height-side)/2,side,side,0,0,224,224);
+  return canvas.toDataURL('image/jpeg',0.82);
+ }finally{bitmap.close()}
+}
+function bindProfile(){
+ const user=current,form=$('profileForm'),preview=$('previewAvatar'),file=form.elements.photo;
+ let avatar=user.avatar,version=0;
+ form.elements.full_name.value=user.full_name;
+ showAvatar(preview,avatar);
+ file.onchange=async()=>{
+  const request=++version;
+  updateBusy(form,true);
+  try{
+   const src=file.files.length?await compressAvatar(file.files[0]):user.avatar;
+   if(request===version)showAvatar(preview,avatar=src);
+  }catch(error){
+   if(request!==version)return;
+   file.value='';showAvatar(preview,avatar=user.avatar);
+   toast(error.name==='Error'?error.message:'Акс хонда нашуд. Акси дигарро интихоб кунед.');
+  }finally{if(request===version)updateBusy(form,false)}
+ };
+ $('removeAvatar').onclick=()=>{
+  version++;file.value='';showAvatar(preview,avatar=null);updateBusy(form,false);
+ };
+ form.onsubmit=async e=>{
+  e.preventDefault();
+  if(form.querySelector('[type=submit]').disabled)return;
+  const full_name=form.elements.full_name.value.trim();
+  if(full_name.length<2)return toast('Ному насабро пурра нависед.');
+  const controls=Array.from(form.elements);
+  controls.forEach(c=>c.disabled=true);
+  try{
+   const {error}=await client.from('profiles').update({full_name,avatar}).eq('id',user.id).select('id').single();
+   if(error)throw error;
+   if(current!==user)return;
+   Object.assign(user,{full_name,avatar});
+   const cached=data.students.find(s=>s.id===user.id);
+   if(cached)cached.full_name=full_name;
+   indexedStudents=null;
+   if(role()==='student')$('dashTitle').textContent='Салом, '+full_name;
+   showAvatar($('dashAvatar'),avatar);
+   file.value='';toast('Маълумоти шахсӣ сабт шуд.');
+  }catch(error){fail(error)}finally{controls.forEach(c=>c.disabled=false)}
+ };
+}
 function accountSettings(){
- panel(`<div class="panel-card"><h3>Иваз кардани логин (email)</h3><p class="muted">Email-и ҳозира: <span id="currentEmail">...</span></p><form id="emailForm" class="form-grid one"><label>Email-и нав<input type="email" name="email" required></label><button class="btn primary">Иваз кардани email</button></form><p class="hint">Supabase метавонад тасдиқи почтаи кӯҳна ва навро талаб кунад.</p></div><div class="panel-card"><h3>Иваз кардани парол</h3><form id="passwordForm" class="form-grid one"><label>Пароли ҳозира<input name="current_password" type="password" autocomplete="current-password" required></label><label>Пароли нав (камаш 8 аломат)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label><label>Такрори пароли нав<input name="confirm" type="password" autocomplete="new-password" minlength="8" required></label><button class="btn primary">Иваз кардани парол</button></form></div>`);
+ panel(`<div class="panel-card"><h3>Маълумоти шахсӣ</h3>
+ <form id="profileForm" class="form-grid one">
+ <label>Ному насаб<input name="full_name" autocomplete="name" required minlength="2" maxlength="200"></label>
+ <img class="avatar" id="previewAvatar" hidden alt="Намуди акс">
+ <label>Акси профил (JPG, PNG ё WebP, то 8 МБ)<input name="photo" type="file" accept="image/jpeg,image/png,image/webp"></label>
+ <button class="btn ghost" id="removeAvatar" type="button">Хориҷ кардани акс</button>
+ <button class="btn primary" type="submit">Сабти тағйирот</button></form></div>
+ <div class="panel-card"><h3>Иваз кардани логин (email)</h3><p class="muted">Email-и ҳозира: <span id="currentEmail">...</span></p><form id="emailForm" class="form-grid one"><label>Email-и нав<input type="email" name="email" required></label><button class="btn primary">Иваз кардани email</button></form><p class="hint">Supabase метавонад тасдиқи почтаи кӯҳна ва навро талаб кунад.</p></div><div class="panel-card"><h3>Иваз кардани парол</h3><form id="passwordForm" class="form-grid one"><label>Пароли ҳозира<input name="current_password" type="password" autocomplete="current-password" required></label><label>Пароли нав (камаш 8 аломат)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label><label>Такрори пароли нав<input name="confirm" type="password" autocomplete="new-password" minlength="8" required></label><button class="btn primary">Иваз кардани парол</button></form></div>`);
+ bindProfile();
  client.auth.getUser().then(({data})=>{$('currentEmail').textContent=data?.user?.email||'—';$('emailForm').elements.email.value=data?.user?.email||''}).catch(fail);
  $('emailForm').onsubmit=async e=>{
   e.preventDefault();const email=String(new FormData(e.target).get('email')||'').trim();
@@ -802,9 +870,37 @@ $('loginForm').onsubmit=async e=>{
  const f=Object.fromEntries(new FormData(e.target));
  try{updateBusy(e.target,true);const {error}=await client.auth.signInWithPassword({email:f.identity.trim(),password:f.password});if(error)throw error;await loadCurrent()}catch(ex){fail(ex)}finally{updateBusy(e.target,false)}
 };
+$('forgotBtn').onclick=()=>{
+ $('forgotForm').elements.email.value=$('loginForm').elements.identity.value;
+ $('forgotStatus').textContent='';
+ view('forgot');
+};
+$('forgotForm').onsubmit=async e=>{
+ e.preventDefault();
+ const form=e.target,status=$('forgotStatus');
+ updateBusy(form,true);
+ status.textContent='Дархост фиристода мешавад…';
+ try{
+  const {error}=await client.auth.resetPasswordForEmail(form.elements.email.value.trim(),{
+   redirectTo:location.origin+location.pathname
+  });
+  if(error)throw error;
+  status.textContent='Агар ин почта сабт шуда бошад, пайванди барқарорсозиро мегиред. Паёмдон ва ҷузвдони спамро санҷед.';
+ }catch(error){
+  status.textContent=error.status===429?'Каме интизор шавед ва боз кӯшиш кунед.':'Паём фиристода нашуд. Боз кӯшиш кунед.';
+ }finally{updateBusy(form,false)}
+};
 async function init(){
+ const params=new URLSearchParams(location.hash.slice(1));
+ if(client&&params.get('error_code')==='otp_expired'){
+  history.replaceState(null,'',location.pathname);
+  $('forgotBtn').click();
+  $('forgotStatus').textContent='Пайванд дигар эътибор надорад. Пайванди нав дархост кунед.';
+  getUniversities().catch(fail);
+  return;
+ }
  if(!client){view('setup');return}
- try{await Promise.all([getUniversities(),loadCurrent()]);if(activeTab==='home'&&current&&!$('dashboard').classList.contains('hidden'))home()}catch(e){fail(e);if(!$('dashboard').classList.contains('hidden'))return;view('welcome')}
+ try{await Promise.all([getUniversities(),loadCurrent()]);if(activeTab==='home'&&current&&!$('dashboard').classList.contains('hidden'))home()}catch(e){fail(e);if(recovering)return;if(!$('dashboard').classList.contains('hidden'))return;view('welcome')}
 }
 if(client)client.auth.onAuthStateChange(event=>{
  if(event!=='PASSWORD_RECOVERY')return;
@@ -815,6 +911,7 @@ $('recoveryForm').onsubmit=async e=>{
  e.preventDefault();
  if(!recovering)return;
  const form=e.target;
+ if(form.elements.password.value!==form.elements.confirm.value)return toast('Паролҳои нав мувофиқат намекунанд.');
  try{
   updateBusy(form,true);
   const {error}=await client.auth.updateUser({password:new FormData(form).get('password')});
